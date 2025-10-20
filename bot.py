@@ -21,7 +21,7 @@ import subprocess
 from pathlib import Path
 from dotenv import load_dotenv
 from telethon import TelegramClient, events
-from moviepy.editor import VideoFileClip
+from moviepy import VideoFileClip
 
 # Optional: use uvloop on supported platforms for performance
 try:
