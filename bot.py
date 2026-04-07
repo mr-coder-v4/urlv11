@@ -1,259 +1,184 @@
 #!/usr/bin/env python3
-"""
-Telegram video-download-and-upload bot (Telethon)
-
-Features:
-- Uses yt-dlp + aria2c for downloads (safer, runs as list -> no shell=True)
-- Runs blocking tasks (yt-dlp, moviepy) in threads via asyncio.to_thread
-- Unique filenames per request to avoid collisions
-- Progress updates for upload (edits a status message)
-- 2 GB file size check (adjust MAX_BYTES if needed)
-- Concurrency guard using asyncio.Semaphore
-- Basic retry logic for downloads
-"""
-
 import asyncio
 import os
 import uuid
 import shlex
 import logging
 import subprocess
+import json
+import time
+import math
 from pathlib import Path
+from collections import defaultdict
+from typing import Optional, Tuple, Union, BinaryIO
 from dotenv import load_dotenv
-from telethon import TelegramClient, events
-from moviepy import VideoFileClip
 
-# Optional: use uvloop on supported platforms for performance
-try:
-    import uvloop
-    asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
-except Exception:
-    pass
+from telethon import TelegramClient, events, helpers, utils
+from telethon.network import MTProtoSender
+from telethon.tl.alltlobjects import LAYER
+from telethon.tl.functions import InvokeWithLayerRequest
+from telethon.tl.functions.auth import ExportAuthorizationRequest, ImportAuthorizationRequest
+from telethon.tl.functions.upload import SaveBigFilePartRequest, SaveFilePartRequest
+from telethon.tl.types import InputFile, InputFileBig, TypeInputFile
 
-# Logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("tg-video-bot")
-
-# Load env
+# --- CONFIGURATION ---
 load_dotenv()
-API_ID = os.getenv("API_ID")
+API_ID = int(os.getenv("API_ID"))
 API_HASH = os.getenv("API_HASH")
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 
-if not (API_ID and API_HASH and BOT_TOKEN):
-    raise SystemExit("Please set API_ID, API_HASH, BOT_TOKEN in .env")
-
-try:
-    API_ID = int(API_ID)
-except ValueError:
-    raise SystemExit("API_ID must be an integer")
-
-# Telethon client
-client = TelegramClient("bot", API_ID, API_HASH).start(bot_token=BOT_TOKEN)
-
-# Paths & limits
 DOWNLOADS = Path("downloads")
 DOWNLOADS.mkdir(exist_ok=True)
-MAX_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB limit (adjust if you have different limit)
-THUMB_TIME_FRACTION = 0.1  # when taking thumbnail, fraction of duration (or fallback)
-CONCURRENT_WORKERS = 2  # max concurrent download+upload jobs
-
-# Concurrency guard
+CONCURRENT_WORKERS = 2
 sema = asyncio.Semaphore(CONCURRENT_WORKERS)
 
-# Helper: build yt-dlp command (list form => no shell injection)
-def build_yt_dlp_command(url: str, out_path: str):
-    return [
-        "yt-dlp",
-        "-f",
-        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best",
-        "--no-check-certificate",
-        "-o",
-        out_path,
-        "-N",
-        "10",
-        "--external-downloader",
-        "aria2c",
-        "--external-downloader-args",
-        "aria2c:-x16 -s16 -j16 -k1M",
-        url,
-    ]
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("tg-fast-bot")
 
-# Blocking download function (runs synchronously; call from a thread)
-def download_with_ytdlp_sync(url: str, out_path: str, timeout: int = 60 * 60 * 2):
-    """Run yt-dlp blocking. Raises CalledProcessError on failure."""
-    cmd = build_yt_dlp_command(url, out_path)
-    logger.info("Starting download: %s", " ".join(shlex.quote(x) for x in cmd))
-    subprocess.run(cmd, check=True, timeout=timeout)
-    logger.info("Download finished: %s", out_path)
-    return out_path
+client = TelegramClient("bot", API_ID, API_HASH).start(bot_token=BOT_TOKEN)
 
-# Blocking metadata extraction & thumbnail generation
-def get_video_metadata_sync(video_path: str, thumbnail_path: str):
-    logger.info("Extracting metadata for: %s", video_path)
-    clip = VideoFileClip(video_path)
-    # Choose thumbnail time robustly
-    if clip.duration <= 0.5:
-        t = 0
-    else:
-        t = min(max(0.1, clip.duration * THUMB_TIME_FRACTION), clip.duration / 2)
-    clip.save_frame(thumbnail_path, t=t)
-    width, height = clip.size
-    duration = int(clip.duration)
-    clip.close()
-    logger.info("Metadata: %dx%d, %ds, thumb=%s", width, height, duration, thumbnail_path)
-    return thumbnail_path, width, height, duration
+# ---------------- PARALLEL UPLOAD CORE ----------------
 
-# Async-safe progress updater for Telethon upload
-def make_progress_callback(message_obj, loop, min_update_fraction=0.02):
-    """Returns a callback function (uploaded, total) -> None.
-       The callback schedules message edits on the event loop.
-    """
-    state = {"last_fraction": 0.0}
+class UploadSender:
+    def __init__(self, client, sender, file_id, part_count, big, index, stride, loop):
+        self.client, self.sender, self.loop = client, sender, loop
+        self.stride, self.previous = stride, None
+        if big:
+            self.request = SaveBigFilePartRequest(file_id, index, part_count, b"")
+        else:
+            self.request = SaveFilePartRequest(file_id, index, b"")
 
-    def _cb(uploaded: int, total: int):
-        if total == 0:
-            return
-        frac = uploaded / total
-        # update only when progressed enough or finished
-        if frac - state["last_fraction"] < min_update_fraction and frac < 0.999:
-            return
-        state["last_fraction"] = frac
-        pct = frac * 100.0
-        # schedule coroutine to edit the message
-        async def _edit():
-            try:
-                await message_obj.edit(
-                    f"Uploading: {pct:.1f}% ({uploaded//1024//1024} MB / {total//1024//1024} MB)"
-                )
-            except Exception:
-                # ignore edit failures (rate limits)
-                pass
-        asyncio.run_coroutine_threadsafe(_edit(), loop)
+    async def next(self, data: bytes):
+        if self.previous: await self.previous
+        self.previous = self.loop.create_task(self._next(data))
 
-    return _cb
+    async def _next(self, data: bytes):
+        self.request.bytes = data
+        await self.client._call(self.sender, self.request)
+        self.request.file_part += self.stride
 
-# /start handler
-@client.on(events.NewMessage(pattern=r"^/start"))
-async def start(event):
-    await event.respond(
-        "Hello! Send a direct download link (http/https). I will download and upload the video back. "
-        "Large files up to ~2 GB are supported (subject to host/network)."
-    )
+    async def disconnect(self):
+        if self.previous: await self.previous
+        return await self.sender.disconnect()
 
-# Main message handler
+class ParallelTransferrer:
+    def __init__(self, client):
+        self.client, self.loop = client, client.loop
+        self.dc_id = client.session.dc_id
+        self.auth_key = client.session.auth_key
+        self.senders, self.upload_ticker = [], 0
+
+    async def _create_sender(self):
+        dc = await self.client._get_dc(self.dc_id)
+        sender = MTProtoSender(self.auth_key, loggers=self.client._log)
+        await sender.connect(self.client._connection(dc.ip_address, dc.port, dc.id, loggers=self.client._log))
+        if not self.auth_key:
+            auth = await self.client(ExportAuthorizationRequest(self.dc_id))
+            self.client._init_request.query = ImportAuthorizationRequest(id=auth.id, bytes=auth.bytes)
+            await sender.send(InvokeWithLayerRequest(LAYER, self.client._init_request))
+            self.auth_key = sender.auth_key
+        return sender
+
+    async def init_upload(self, file_id, file_size):
+        conns = 20 if file_size > 100*1024*1024 else 10
+        part_size = utils.get_appropriated_part_size(file_size) * 1024
+        part_count = (file_size + part_size - 1) // part_size
+        big = file_size > 10 * 1024 * 1024
+        self.senders = await asyncio.gather(*[
+            self._create_upload_sender(file_id, part_count, big, i, conns) for i in range(conns)
+        ])
+        return part_size, part_count, big
+
+    async def _create_upload_sender(self, f_id, p_count, big, idx, stride):
+        return UploadSender(self.client, await self._create_sender(), f_id, p_count, big, idx, stride, self.loop)
+
+    async def upload(self, part):
+        await self.senders[self.upload_ticker].next(part)
+        self.upload_ticker = (self.upload_ticker + 1) % len(self.senders)
+
+    async def finish(self):
+        await asyncio.gather(*[s.disconnect() for s in self.senders])
+
+async def fast_upload(file_path, name, bot, event, start_time, msg_prefix):
+    file_id = helpers.generate_random_long()
+    file_size = os.path.getsize(file_path)
+    uploader = ParallelTransferrer(bot)
+    part_size, part_count, is_large = await uploader.init_upload(file_id, file_size)
+    
+    with open(file_path, "rb") as f:
+        part_idx = 0
+        while True:
+            chunk = f.read(part_size)
+            if not chunk: break
+            await uploader.upload(chunk)
+            part_idx += 1
+            if part_idx % 5 == 0 or part_idx == part_count:
+                await update_progress(part_idx * part_size, file_size, event, start_time, msg_prefix)
+    
+    await uploader.finish()
+    return InputFileBig(file_id, part_count, name) if is_large else InputFile(file_id, part_count, name, b"")
+
+async def update_progress(current, total, event, start, msg_prefix):
+    if total == 0: return
+    now = time.time()
+    if (now - start) < 3 and current < total: return # Throttle edits
+    pct = min(current * 100 / total, 100.0)
+    filled = math.floor(pct / 10)
+    bar = "▰" * filled + "▱" * (10 - filled)
+    try:
+        await event.edit(f"{msg_prefix}\n**[{bar}]** `{pct:.2f}%`")
+    except: pass
+
+# ---------------- VIDEO UTILS ----------------
+
+def get_video_metadata_sync(video_path, thumb_path):
+    cmd = ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", video_path]
+    res = json.loads(subprocess.run(cmd, capture_output=True, text=True).stdout)
+    dur = float(res.get("format", {}).get("duration", 0))
+    v = next((s for s in res.get("streams", []) if s.get("codec_type") == "video"), {})
+    w, h = int(v.get("width", 0)), int(v.get("height", 0))
+    ss = min(2, dur / 2)
+    subprocess.run(["ffmpeg", "-y", "-ss", str(ss), "-i", video_path, "-frames:v", "1", thumb_path], capture_output=True)
+    return thumb_path, w, h, int(dur)
+
+def download_sync(url, out):
+    cmd = ["yt-dlp", "-f", "mp4", "-o", out, "--external-downloader", "aria2c", url]
+    subprocess.run(cmd, check=True)
+
+# ---------------- BOT HANDLERS ----------------
+
+@client.on(events.NewMessage(pattern="/start"))
+async def start(e):
+    await e.respond("Send a link to download and upload via Parallel MTProto! 🚀")
+
 @client.on(events.NewMessage)
-async def handle_message(event):
-    text = event.raw_text or ""
-    if not text.lower().startswith(("http://", "https://")):
-        return  # ignore non-url messages
-
-    url = text.strip()
-    # Acquire concurrency slot
-    if not sema.locked():
-        await event.reply("Queued your request. Waiting for a worker slot...")
-    await sema.acquire()
-    try:
-        await process_download_upload(event, url)
-    finally:
-        sema.release()
-
-async def process_download_upload(event, url: str):
-    loop = asyncio.get_event_loop()
-    uid = uuid.uuid4().hex
-    out_mp4 = str(DOWNLOADS / f"video_{uid}.mp4")
-    thumb_path = str(DOWNLOADS / f"thumb_{uid}.png")
-    status_msg = await event.reply("Starting download...")
-
-    # Download with retries
-    max_retries = 2
-    for attempt in range(1, max_retries + 1):
+async def handle(e):
+    url = e.raw_text.strip()
+    if not url.startswith("http"): return
+    
+    async with sema:
+        status = await e.reply("📥 Downloading...")
+        uid = uuid.uuid4().hex
+        v_path, t_path = str(DOWNLOADS/f"{uid}.mp4"), str(DOWNLOADS/f"{uid}.jpg")
+        
         try:
-            await asyncio.to_thread(download_with_ytdlp_sync, url, out_mp4)
-            break
-        except subprocess.CalledProcessError as e:
-            logger.exception("yt-dlp failed (attempt %s): %s", attempt, e)
-            if attempt < max_retries:
-                await status_msg.edit(f"Download failed, retrying (attempt {attempt+1})...")
-                continue
-            else:
-                await status_msg.edit(f"Download failed after {attempt} attempts: {e}")
-                # cleanup partial file
-                try:
-                    if os.path.exists(out_mp4):
-                        os.remove(out_mp4)
-                except Exception:
-                    pass
-                return
-        except Exception as e:
-            logger.exception("Unexpected download error")
-            await status_msg.edit(f"Download failed: {e}")
-            try:
-                if os.path.exists(out_mp4):
-                    os.remove(out_mp4)
-            except Exception:
-                pass
-            return
-
-    # Check file size
-    try:
-        file_size = os.path.getsize(out_mp4)
-    except Exception as e:
-        logger.exception("Failed to stat downloaded file")
-        await status_msg.edit(f"Download completed but file not found: {e}")
-        return
-
-    MB = file_size / (1024 ** 2)
-    logger.info("Downloaded size: %.2f MB", MB)
-    if file_size > MAX_BYTES:
-        await status_msg.edit(f"File is {file_size/(1024**3):.2f} GB — exceeds {MAX_BYTES/(1024**3):.2f} GB limit. Aborting.")
-        try:
-            os.remove(out_mp4)
-        except Exception:
-            pass
-        return
-
-    # Extract metadata and thumbnail (in thread)
-    try:
-        thumb, width, height, duration = await asyncio.to_thread(get_video_metadata_sync, out_mp4, thumb_path)
-    except Exception as e:
-        logger.exception("Failed to extract metadata/thumbnail: %s", e)
-        # proceed without thumb/metadata
-        thumb = None
-        width = None
-        height = None
-        duration = None
-
-    # Prepare progress callback
-    progress_cb = make_progress_callback(status_msg, loop, min_update_fraction=0.02)
-
-    # Attempt upload
-    try:
-        await status_msg.edit(f"Uploading: 0% ({int(MB)} MB)")
-        await client.send_file(
-            event.chat_id,
-            out_mp4,
-            thumb=thumb,
-            supports_streaming=True,
-            width=width,
-            height=height,
-            duration=duration,
-            caption=os.path.basename(out_mp4),
-            progress_callback=progress_cb,
-        )
-        await status_msg.edit("Uploaded successfully.")
-    except Exception as e:
-        logger.exception("Upload failed: %s", e)
-        await status_msg.edit(f"Upload failed: {e}")
-    finally:
-        # Ensure cleanup
-        for f in (out_mp4, thumb_path):
-            try:
-                if f and os.path.exists(f):
-                    os.remove(f)
-            except Exception:
-                pass
+            await asyncio.to_thread(download_sync, url, v_path)
+            thumb, w, h, dur = await asyncio.to_thread(get_video_metadata_sync, v_path, t_path)
+            
+            input_file = await fast_upload(v_path, f"{uid}.mp4", client, status, time.time(), "📤 Uploading")
+            
+            await client.send_file(
+                e.chat_id, file=input_file, thumb=thumb, width=w, height=h, 
+                duration=dur, supports_streaming=True, caption=f"Done in parallel! ✅"
+            )
+            await status.delete()
+        except Exception as err:
+            logger.error(err)
+            await e.respond(f"❌ Error: {err}")
+        finally:
+            for f in (v_path, t_path):
+                if os.path.exists(f): os.remove(f)
 
 if __name__ == "__main__":
-    print("Bot starting... (press Ctrl+C to stop)")
+    print("Bot is running...")
     client.run_until_disconnected()
